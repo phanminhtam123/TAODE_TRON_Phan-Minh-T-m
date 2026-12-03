@@ -1,0 +1,6 @@
+{
+  "name": "Phần mềm Tạo & Trộn Đề Toán THPT (Gói ex_test & LaTeX)",
+  "description": "Ứng dụng tạo đề theo ma trận và trộn đề chuyên nghiệp từ file TeX theo gói ex_test (tách Phần I, II, III, IV), xuất LaTeX chuẩn và đáp án TNMaker QR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
