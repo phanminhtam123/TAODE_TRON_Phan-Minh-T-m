@@ -7,7 +7,13 @@ import {
   ShuffledExamResult,
   ShufflerSettings,
 } from '../types';
-import { DAU_MAIN_DE, DAU_MAIN_LG } from './latexTemplates';
+import {
+  buildExTestPreamble,
+  DAU_MAIN_DE,
+  DAU_MAIN_LG,
+  escapeLatexText,
+  ExTestCompileMode,
+} from './latexTemplates';
 import { PART_META } from './exTestParser';
 
 /**
@@ -323,25 +329,26 @@ export function shuffleFromCategories(
   }
 
   // Construct master main.tex and mainLG.tex
-  const listInput = examCodes.map(c => `de-${c}`).join(',');
+  const listInputDe = examCodes.map(c => `de-${c}`).join(',');
+  const listInputLg = examCodes.map(c => `loigiai-${c}`).join(',');
   const isTwoCol = settings.headerStyle === 'two_col';
 
-  const tieudeDef = isTwoCol
-    ? `\\def\\tdso{${generalInfo.soGiaoDuc}}
-\\def\\tdtruong{${generalInfo.truong}}
-\\def\\tdkithi{${generalInfo.kyThi}}
-\\def\\tdlop{MÔN: ${generalInfo.monThi}}
-\\def\\tdthoigian{Thời gian: ${generalInfo.thoiGian}}
-\\def\\ttgv{GV: ${generalInfo.giaoVien}}
-\\begin{document}
-\\foreach \\de in {${listInput}}{{\\input{data/\\de}}}
+  const headerDefs = isTwoCol
+    ? `\\def\\tdso{${escapeLatexText(generalInfo.soGiaoDuc)}}
+\\def\\tdtruong{${escapeLatexText(generalInfo.truong)}}
+\\def\\tdkithi{${escapeLatexText(generalInfo.kyThi)}}
+\\def\\tdlop{MÔN: ${escapeLatexText(generalInfo.monThi)}}
+\\def\\tdthoigian{Thời gian: ${escapeLatexText(generalInfo.thoiGian)}}
+\\def\\ttgv{GV: ${escapeLatexText(generalInfo.giaoVien)}}
 `
-    : `\\def\\ttgv{GV: ${generalInfo.giaoVien}}
-\\begin{document}
-\\foreach \\de in {${listInput}}{{\\input{data/\\de}}}
+    : `\\def\\ttgv{GV: ${escapeLatexText(generalInfo.giaoVien)}}
 `;
 
-  let masterMainTex = DAU_MAIN_DE + tieudeDef;
+  let masterMainTex =
+    DAU_MAIN_DE +
+    headerDefs +
+    `\\begin{document}\n\\foreach \\de in {${listInputDe}}{{\\input{data/\\de}}}\n`;
+
   if (settings.includeAnsBox) {
     for (const code of examCodes) {
       if (hasPartData.TN) {
@@ -357,7 +364,10 @@ export function shuffleFromCategories(
   }
   masterMainTex += `\n\\end{document}\n`;
 
-  const masterMainLgTex = DAU_MAIN_LG + tieudeDef + `\n\\end{document}\n`;
+  const masterMainLgTex =
+    DAU_MAIN_LG +
+    headerDefs +
+    `\\begin{document}\n\\foreach \\de in {${listInputLg}}{{\\input{data/\\de}}}\n\\end{document}\n`;
 
   // Construct TNMaker QR Code JSON Payload
   const qrDictParts: string[] = [];
@@ -383,6 +393,101 @@ export function shuffleFromCategories(
     mainLgTex: masterMainLgTex,
     qrPayload,
   };
+}
+
+/**
+ * Builds a complete, self-contained .tex document ready to compile directly
+ * with pdflatex + ex_test.sty (flat answer file paths so no subdirectory is required).
+ */
+export function buildStandaloneCompileTex(
+  exams: ShuffledExamResult[],
+  mode: ExTestCompileMode,
+  generalInfo: GeneralInfoConfig,
+  options: {
+    includeAnsBox: boolean;
+    headerStyle: 'two_col' | 'one_col';
+  }
+): string {
+  const preamble = buildExTestPreamble(mode);
+  const includeSolutions = mode === 'loigiai' || mode === 'solcolor';
+  const isTwoCol = options.headerStyle === 'two_col';
+
+  const headerDefs = `\\def\\tdso{${escapeLatexText(generalInfo.soGiaoDuc)}}
+\\def\\tdtruong{${escapeLatexText(generalInfo.truong)}}
+\\def\\tdkithi{${escapeLatexText(generalInfo.kyThi)}}
+\\def\\tdlop{MÔN: ${escapeLatexText(generalInfo.monThi)}}
+\\def\\tdthoigian{Thời gian: ${escapeLatexText(generalInfo.thoiGian)}}
+\\def\\ttgv{GV: ${escapeLatexText(generalInfo.giaoVien)}}
+`;
+
+  let body = '';
+  const ansBlocks: string[] = [];
+
+  exams.forEach((exam, examIdx) => {
+    const code = exam.code;
+    if (examIdx > 0) {
+      body += `\n\\newpage\n\\setcounter{page}{1}\n`;
+    } else {
+      body += `\\setcounter{page}{1}\n`;
+    }
+
+    if (isTwoCol) {
+      body += `\\Tieude{${code}}\n`;
+    } else {
+      const titleText = includeSolutions
+        ? `HƯỚNG DẪN GIẢI CHI TIẾT - Mã đề: ${code}`
+        : `${escapeLatexText(generalInfo.kyThi)} - Mã đề: ${code}`;
+      body += `\\begin{center}\n\\Large{\\textbf{${titleText}}}\\\\\n\\normalsize Môn: ${escapeLatexText(generalInfo.monThi)} --- Thời gian: ${escapeLatexText(generalInfo.thoiGian)}\n\\end{center}\\par\\medskip\n`;
+    }
+
+    for (const part of exam.parts) {
+      if (part.questions.length === 0) continue;
+      const qCount = part.questions.length;
+      const ansKey =
+        part.type === 'TN'
+          ? `ans-DeTN-${code}`
+          : part.type === 'TF'
+          ? `ans-DeTF-${code}`
+          : part.type === 'TL'
+          ? `ans-DeTL-${code}`
+          : `ans-DeTV-${code}`;
+
+      if (part.type === 'TN') {
+        body += `\n\\textbf{${part.name}. ${part.title}.} \\textit{(Thí sinh trả lời từ câu 1 đến câu ${qCount}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.)}\n`;
+        body += `\\setcounter{ex}{0}\n\\Opensolutionfile{ans}[${ansKey}]\n`;
+        if (options.includeAnsBox) {
+          ansBlocks.push(`\\indapan{${code} (Trắc nghiệm)}{10}{${ansKey}}`);
+        }
+      } else if (part.type === 'TF') {
+        body += `\n\\textbf{${part.name}. ${part.title}.} \\textit{(Thí sinh trả lời từ câu 1 đến câu ${qCount}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.)}\n`;
+        body += `\\setcounter{ex}{0}\n\\Opensolutionfile{ans}[${ansKey}]\n`;
+        if (options.includeAnsBox) {
+          ansBlocks.push(`\\indapan{${code} (Đúng - Sai)}{4}{${ansKey}}`);
+        }
+      } else if (part.type === 'TL') {
+        body += `\n\\textbf{${part.name}. ${part.title}.} \\textit{(Thí sinh trả lời từ câu 1 đến câu ${qCount}. Mỗi câu viết kết quả dạng số.)}\n`;
+        body += `\\setcounter{ex}{0}\n\\Opensolutionfile{ans}[${ansKey}]\n`;
+        if (options.includeAnsBox) {
+          ansBlocks.push(`\\indapan{${code} (Trả lời ngắn)}{6}{${ansKey}}`);
+        }
+      } else {
+        body += `\n\\textbf{${part.name}. ${part.title}.} \\textit{(Thí sinh trình bày lời giải chi tiết từ câu 1 đến câu ${qCount}.)}\n`;
+        body += `\\setcounter{ex}{0}\n\\Opensolutionfile{ans}[${ansKey}]\n`;
+      }
+
+      part.questions.forEach(q => {
+        body += reconstructQuestionLatex(q, q.choices, includeSolutions) + '\n';
+      });
+
+      body += `\\Closesolutionfile{ans}\n`;
+    }
+  });
+
+  if (options.includeAnsBox && ansBlocks.length > 0) {
+    body += `\n\\newpage\n` + ansBlocks.join('\n') + `\n`;
+  }
+
+  return `${preamble}${headerDefs}\\begin{document}\n${body}\\end{document}\n`;
 }
 
 /**

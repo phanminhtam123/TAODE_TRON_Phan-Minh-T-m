@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   ClassificationMode,
   GeneralInfoConfig,
@@ -13,14 +13,17 @@ import {
   PART_META,
   parseMultiExTestFiles,
 } from '../utils/exTestParser';
-import { shuffleFromCategories } from '../utils/exTestShuffler';
-import { SAMPLE_MULTI_TEX_FILES } from '../utils/latexTemplates';
+import { buildStandaloneCompileTex, shuffleFromCategories } from '../utils/exTestShuffler';
+import { ExTestCompileMode, SAMPLE_MULTI_TEX_FILES } from '../utils/latexTemplates';
 import {
+  compileTexToPdf,
   downloadFile,
   generateCompleteZipPackage,
   generateTNMakerExcelBlob,
   generateTNMakerQrDataUrl,
+  loadExTestStyContent,
 } from '../utils/exportManager';
+import { ExamVisualPreview } from './ExamVisualPreview';
 import {
   X,
   Shuffle,
@@ -43,6 +46,12 @@ import {
   Minus,
   FolderOpen,
   AlertCircle,
+  Eye,
+  FileOutput,
+  Loader2,
+  RefreshCw,
+  Terminal,
+  Package,
 } from 'lucide-react';
 
 interface ExTestShufflerModalProps {
@@ -75,6 +84,58 @@ const CLASSIFICATION_OPTIONS: Array<{
     mode: 'by_part_only',
     label: 'Gộp theo Phần (I–IV)',
     hint: 'Chỉ tách Phần I (TN), II (Đ/S), III (TLN), IV (TL)',
+  },
+];
+
+type ResultTabKey = 'preview' | 'files' | 'pdf' | 'matrix' | 'qr';
+type GeneratedFileKey =
+  | 'de'
+  | 'standalone'
+  | 'loigiai'
+  | 'ansTN'
+  | 'ansTF'
+  | 'ansTL'
+  | 'main'
+  | 'mainLG'
+  | 'ex_test';
+
+interface CachedPdfEntry {
+  blob: Blob;
+  objectUrl: string;
+  filename: string;
+  sizeKb: number;
+  compiledAt: string;
+}
+
+const EX_TEST_MODE_OPTIONS: Array<{
+  mode: ExTestCompileMode;
+  label: string;
+  optionTag: string;
+  desc: string;
+}> = [
+  {
+    mode: 'dethi',
+    label: 'Đề thi học sinh',
+    optionTag: '[dethi]',
+    desc: 'Ẩn lời giải, giữ bảng đáp án tùy chọn',
+  },
+  {
+    mode: 'color',
+    label: 'Tô đỏ đáp án',
+    optionTag: '[color]',
+    desc: 'Tô đỏ phương án đúng, không in lời giải',
+  },
+  {
+    mode: 'loigiai',
+    label: 'Kèm lời giải',
+    optionTag: '[loigiai]',
+    desc: 'In đầy đủ đáp án và lời giải chi tiết',
+  },
+  {
+    mode: 'solcolor',
+    label: 'Khung màu lời giải',
+    optionTag: '[solcolor]',
+    desc: 'Đóng khung màu cho từng hướng dẫn giải',
   },
 ];
 
@@ -132,10 +193,48 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
   } | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [activeExamCode, setActiveExamCode] = useState<string>('');
-  const [activeResultTab, setActiveResultTab] = useState<'tex' | 'sol' | 'matrix' | 'qr'>('tex');
+  const [activeResultTab, setActiveResultTab] = useState<ResultTabKey>('preview');
+  const [previewShowAnswers, setPreviewShowAnswers] = useState<boolean>(false);
+  const [activeGeneratedFileKey, setActiveGeneratedFileKey] = useState<GeneratedFileKey>('de');
+  const [exTestStyText, setExTestStyText] = useState<string>('');
+  const [isLoadingSty, setIsLoadingSty] = useState<boolean>(false);
+
+  // PDF compilation state
+  const [pdfScope, setPdfScope] = useState<'single' | 'all'>('single');
+  const [pdfMode, setPdfMode] = useState<ExTestCompileMode>('dethi');
+  const [pdfIncludeAnsBox, setPdfIncludeAnsBox] = useState<boolean>(true);
+  const [pdfCache, setPdfCache] = useState<Record<string, CachedPdfEntry>>({});
+  const pdfCacheRef = useRef<Record<string, CachedPdfEntry>>({});
+  const [isCompilingPdf, setIsCompilingPdf] = useState<boolean>(false);
+  const [pdfError, setPdfError] = useState<{ message: string; log: string } | null>(null);
+  const [showPdfLog, setShowPdfLog] = useState<boolean>(false);
+
   const [isProcessing, setIsProcessing] = useState(false);
   const [copySuccess, setCopySuccess] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Keep pdfCacheRef in sync and revoke object URLs on unmount
+  useEffect(() => {
+    pdfCacheRef.current = pdfCache;
+  }, [pdfCache]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(pdfCacheRef.current).forEach(entry => {
+        URL.revokeObjectURL(entry.objectUrl);
+      });
+    };
+  }, []);
+
+  // Lazily load ex_test.sty content when inspecting it in the file browser
+  useEffect(() => {
+    if (activeGeneratedFileKey !== 'ex_test' || exTestStyText || isLoadingSty) return;
+    setIsLoadingSty(true);
+    loadExTestStyContent()
+      .then(text => setExTestStyText(text))
+      .catch(() => setExTestStyText('% Không tải được nội dung gói ex_test.sty.'))
+      .finally(() => setIsLoadingSty(false));
+  }, [activeGeneratedFileKey, exTestStyText, isLoadingSty]);
 
   // Live parsed overview of all uploaded files
   const liveBank = useMemo(() => {
@@ -180,6 +279,129 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
 
     return { byPart, totalAvailable, totalSelected };
   }, [categories]);
+
+  const currentExam = useMemo(
+    () => shuffledResults?.shuffledExams.find(e => e.code === activeExamCode),
+    [shuffledResults, activeExamCode]
+  );
+
+  // Generated files available for the active exam code
+  const generatedFilesForCode = useMemo(() => {
+    if (!shuffledResults || !currentExam) return [];
+    const code = currentExam.code;
+    const files: Array<{
+      key: GeneratedFileKey;
+      path: string;
+      downloadName: string;
+      group: 'code' | 'project';
+      subtitle: string;
+      content: string;
+    }> = [
+      {
+        key: 'de',
+        path: `data/de-${code}.tex`,
+        downloadName: `de-${code}.tex`,
+        group: 'code',
+        subtitle: `Nội dung đề mã ${code} (nhúng vào main.tex)`,
+        content: currentExam.fullTexContent,
+      },
+      {
+        key: 'standalone',
+        path: `de-${code}-standalone.tex`,
+        downloadName: `de-${code}-standalone.tex`,
+        group: 'code',
+        subtitle: `File độc lập kèm khai báo ex_test (biên dịch trực tiếp)`,
+        content: buildStandaloneCompileTex([currentExam], 'dethi', generalInfo, {
+          includeAnsBox: settings.includeAnsBox,
+          headerStyle: settings.headerStyle,
+        }),
+      },
+      {
+        key: 'loigiai',
+        path: `data/loigiai-${code}.tex`,
+        downloadName: `loigiai-${code}.tex`,
+        group: 'code',
+        subtitle: `Hướng dẫn giải chi tiết mã ${code}`,
+        content: currentExam.solutionTexContent,
+      },
+    ];
+
+    if (currentExam.ansTN.length > 0) {
+      files.push({
+        key: 'ansTN',
+        path: `ans/ans-DeTN-${code}.tex`,
+        downloadName: `ans-DeTN-${code}.tex`,
+        group: 'code',
+        subtitle: `Đáp án Phần I (${currentExam.ansTN.length} câu TN)`,
+        content: currentExam.ansTN
+          .map((ans, idx) => `\\begin{Solution}{${idx + 1}}\n${ans}\n\\end{Solution}`)
+          .join('\n'),
+      });
+    }
+
+    if (currentExam.ansTF.length > 0) {
+      files.push({
+        key: 'ansTF',
+        path: `ans/ans-DeTF-${code}.tex`,
+        downloadName: `ans-DeTF-${code}.tex`,
+        group: 'code',
+        subtitle: `Đáp án Phần II (${currentExam.ansTF.length} câu Đ/S)`,
+        content: currentExam.ansTF
+          .map((ans, idx) => `\\begin{Solution}{${idx + 1}}\n${ans}\n\\end{Solution}`)
+          .join('\n'),
+      });
+    }
+
+    if (currentExam.ansTL.length > 0) {
+      files.push({
+        key: 'ansTL',
+        path: `ans/ans-DeTL-${code}.tex`,
+        downloadName: `ans-DeTL-${code}.tex`,
+        group: 'code',
+        subtitle: `Đáp án Phần III (${currentExam.ansTL.length} câu TLN)`,
+        content: currentExam.ansTL
+          .map((ans, idx) => `\\begin{Solution}{${idx + 1}}\n\\dapsoSA{${ans}}\n\\end{Solution}`)
+          .join('\n'),
+      });
+    }
+
+    files.push(
+      {
+        key: 'main',
+        path: 'main.tex',
+        downloadName: 'main.tex',
+        group: 'project',
+        subtitle: `File chính biên dịch cả ${shuffledResults.shuffledExams.length} mã đề`,
+        content: shuffledResults.mainTex,
+      },
+      {
+        key: 'mainLG',
+        path: 'mainLG.tex',
+        downloadName: 'mainLG.tex',
+        group: 'project',
+        subtitle: 'File chính biên dịch lời giải chi tiết',
+        content: shuffledResults.mainLgTex,
+      },
+      {
+        key: 'ex_test',
+        path: 'ex_test.sty',
+        downloadName: 'ex_test.sty',
+        group: 'project',
+        subtitle: 'Gói lệnh ex_test v3.0 beta 7 đi kèm',
+        content: exTestStyText,
+      }
+    );
+
+    return files;
+  }, [shuffledResults, currentExam, generalInfo, settings.includeAnsBox, settings.headerStyle, exTestStyText]);
+
+  const activeGeneratedFile = useMemo(() => {
+    return (
+      generatedFilesForCode.find(f => f.key === activeGeneratedFileKey) ||
+      generatedFilesForCode[0] ||
+      null
+    );
+  }, [generatedFilesForCode, activeGeneratedFileKey]);
 
   if (!isOpen) return null;
 
@@ -355,6 +577,15 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
     );
   };
 
+  // Clear cached PDFs safely
+  const clearPdfCache = () => {
+    Object.values(pdfCacheRef.current).forEach(entry => {
+      URL.revokeObjectURL(entry.objectUrl);
+    });
+    setPdfCache({});
+    setPdfError(null);
+  };
+
   // Run shuffling from classified categories
   const handleExecuteShuffle = async () => {
     if (selectionSummary.totalSelected === 0) {
@@ -365,9 +596,13 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
     setErrorMsg(null);
     setIsProcessing(true);
     try {
+      clearPdfCache();
       const res = shuffleFromCategories(categories, settings, generalInfo);
       setShuffledResults(res);
       setActiveExamCode(res.shuffledExams[0]?.code || '');
+      setActiveResultTab('preview');
+      setActiveGeneratedFileKey('de');
+      setPdfIncludeAnsBox(settings.includeAnsBox);
 
       const qrUrl = await generateTNMakerQrDataUrl(res.qrPayload);
       setQrDataUrl(qrUrl);
@@ -378,6 +613,78 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
       setErrorMsg('Có lỗi xảy ra trong quá trình trộn đề. Vui lòng kiểm tra lại cấu trúc TeX.');
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  // Compile standalone LaTeX + ex_test.sty to PDF via backend
+  const currentPdfCacheKey = `${pdfScope}:${pdfScope === 'single' ? activeExamCode : 'ALL'}:${pdfMode}:${pdfIncludeAnsBox ? 'ans' : 'noans'}`;
+  const currentCachedPdf = pdfCache[currentPdfCacheKey] || null;
+
+  const handleCompilePdf = async (override?: {
+    scope?: 'single' | 'all';
+    mode?: ExTestCompileMode;
+    includeAnsBox?: boolean;
+  }) => {
+    if (!shuffledResults) return;
+    const scope = override?.scope ?? pdfScope;
+    const mode = override?.mode ?? pdfMode;
+    const includeAns = override?.includeAnsBox ?? pdfIncludeAnsBox;
+
+    const targetExams =
+      scope === 'single'
+        ? shuffledResults.shuffledExams.filter(e => e.code === activeExamCode)
+        : shuffledResults.shuffledExams;
+
+    if (targetExams.length === 0) return;
+
+    const cacheKey = `${scope}:${scope === 'single' ? targetExams[0].code : 'ALL'}:${mode}:${includeAns ? 'ans' : 'noans'}`;
+    const filename =
+      scope === 'single'
+        ? `DeThi_Ma${targetExams[0].code}_${mode}.pdf`
+        : `BoDeThi_${targetExams.length}Ma_${mode}.pdf`;
+
+    setIsCompilingPdf(true);
+    setPdfError(null);
+    setShowPdfLog(false);
+
+    try {
+      const standaloneTex = buildStandaloneCompileTex(targetExams, mode, generalInfo, {
+        includeAnsBox: includeAns,
+        headerStyle: settings.headerStyle,
+      });
+
+      const result = await compileTexToPdf(standaloneTex, filename);
+      if (result.ok && result.blob && result.objectUrl) {
+        const sizeKb = Math.max(1, Math.round(result.blob.size / 1024));
+        const compiledAt = new Date().toLocaleTimeString('vi-VN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+
+        setPdfCache(prev => {
+          if (prev[cacheKey]) {
+            URL.revokeObjectURL(prev[cacheKey].objectUrl);
+          }
+          return {
+            ...prev,
+            [cacheKey]: {
+              blob: result.blob!,
+              objectUrl: result.objectUrl!,
+              filename,
+              sizeKb,
+              compiledAt,
+            },
+          };
+        });
+      } else {
+        setPdfError({
+          message: result.error || 'Biên dịch PDF không thành công.',
+          log: result.log || '',
+        });
+      }
+    } finally {
+      setIsCompilingPdf(false);
     }
   };
 
@@ -408,20 +715,14 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
     a.click();
   };
 
-  const handleCopyCurrentTex = () => {
-    if (!shuffledResults) return;
-    const currentExam = shuffledResults.shuffledExams.find(e => e.code === activeExamCode);
-    if (!currentExam) return;
-
-    const content =
-      activeResultTab === 'sol' ? currentExam.solutionTexContent : currentExam.fullTexContent;
-    navigator.clipboard.writeText(content);
+  const handleCopyActiveFile = () => {
+    if (!activeGeneratedFile) return;
+    navigator.clipboard.writeText(activeGeneratedFile.content);
     setCopySuccess(true);
     setTimeout(() => setCopySuccess(false), 2000);
   };
 
   const activeFile = sourceFiles.find(f => f.id === activeFileId);
-  const currentExam = shuffledResults?.shuffledExams.find(e => e.code === activeExamCode);
   const visibleParts: PartType[] =
     partFilter === 'ALL' ? ['TN', 'TF', 'TL', 'TV'] : [partFilter];
 
@@ -1375,19 +1676,35 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
                       Đã tạo thành công {shuffledResults.shuffledExams.length} mã đề thi ({selectionSummary.totalSelected} câu/đề)
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
-                      Mã đề: {shuffledResults.shuffledExams.map(e => e.code).join(', ')} · Đủ main.tex, mainLG.tex, Excel &amp; QR TNMaker
+                      Mã đề: {shuffledResults.shuffledExams.map(e => e.code).join(', ')} · Đủ ex_test.sty, main.tex, mainLG.tex, PDF, Excel &amp; QR TNMaker
                     </p>
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadZip}
-                  className="inline-flex items-center px-5 py-2.5 rounded-xl font-semibold text-sm text-slate-950 bg-emerald-400 hover:bg-emerald-300 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="w-4 h-4 mr-2" />
-                  Tải trọn gói file ZIP
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveResultTab('pdf');
+                      if (!currentCachedPdf && !isCompilingPdf) {
+                        handleCompilePdf();
+                      }
+                    }}
+                    className="inline-flex items-center px-4 py-2.5 rounded-xl font-semibold text-xs text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <FileOutput className="w-4 h-4 mr-1.5" />
+                    Biên dịch PDF (ex_test)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadZip}
+                    className="inline-flex items-center px-5 py-2.5 rounded-xl font-semibold text-sm text-slate-950 bg-emerald-400 hover:bg-emerald-300 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4 mr-2" />
+                    Tải trọn gói ZIP (+ ex_test.sty)
+                  </button>
+                </div>
               </div>
 
               {/* Exam Code Selector & View Switcher */}
@@ -1398,7 +1715,10 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
                     <button
                       key={e.code}
                       type="button"
-                      onClick={() => setActiveExamCode(e.code)}
+                      onClick={() => {
+                        setActiveExamCode(e.code);
+                        setPdfError(null);
+                      }}
                       className={`px-3 py-1.5 rounded-lg text-xs font-semibold tabular-nums transition-colors cursor-pointer ${
                         activeExamCode === e.code
                           ? 'bg-amber-400 text-slate-950'
@@ -1410,90 +1730,506 @@ export const ExTestShufflerModal: React.FC<ExTestShufflerModalProps> = ({
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs font-medium">
+                <div className="flex flex-wrap items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs font-medium">
                   {(
                     [
-                      { key: 'tex', label: 'TeX Đề thi' },
-                      { key: 'sol', label: 'Lời giải chi tiết' },
-                      { key: 'matrix', label: 'Bảng đáp án' },
-                      { key: 'qr', label: 'QR TNMaker' },
+                      { key: 'preview', label: 'Xem đề trực quan', icon: Eye },
+                      { key: 'files', label: 'Nội dung file theo mã', icon: FileCode },
+                      { key: 'pdf', label: 'Biên dịch PDF', icon: FileOutput },
+                      { key: 'matrix', label: 'Bảng đáp án', icon: FileSpreadsheet },
+                      { key: 'qr', label: 'QR TNMaker', icon: QrCode },
                     ] as const
-                  ).map(tab => (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      onClick={() => setActiveResultTab(tab.key)}
-                      className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        activeResultTab === tab.key
-                          ? 'bg-slate-800 text-white font-semibold'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
+                  ).map(tab => {
+                    const Icon = tab.icon;
+                    return (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setActiveResultTab(tab.key)}
+                        className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                          activeResultTab === tab.key
+                            ? 'bg-slate-800 text-white font-semibold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* TeX / Solution Viewer */}
-              {(activeResultTab === 'tex' || activeResultTab === 'sol') && currentExam && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-slate-400 font-mono">
-                      {activeResultTab === 'sol'
-                        ? `mainLG.tex (Mã đề ${currentExam.code})`
-                        : `data/de-${currentExam.code}.tex`}
-                    </span>
+              {/* TAB 1: Visual Exam Preview (KaTeX) */}
+              {activeResultTab === 'preview' && currentExam && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-950 px-4 py-3 rounded-xl border border-slate-800">
+                    <div className="text-xs text-slate-300 tabular-nums">
+                      <span className="font-semibold text-white">Mã đề {currentExam.code}</span>
+                      <span className="text-slate-600 mx-2" aria-hidden="true">·</span>
+                      <span>
+                        {currentExam.parts.reduce((acc, p) => acc + p.questions.length, 0)} câu hỏi
+                      </span>
+                      <span className="text-slate-600 mx-2" aria-hidden="true">·</span>
+                      <span>
+                        {currentExam.parts.map(p => `${p.name} (${p.questions.length})`).join(', ')}
+                      </span>
+                    </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewShowAnswers(false)}
+                          className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                            !previewShowAnswers
+                              ? 'bg-slate-800 text-white font-semibold'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Đề học sinh
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewShowAnswers(true)}
+                          className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                            previewShowAnswers
+                              ? 'bg-emerald-500/20 text-emerald-300 font-semibold'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Hiện đáp án &amp; lời giải
+                        </button>
+                      </div>
+
                       <button
                         type="button"
-                        onClick={handleCopyCurrentTex}
-                        className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                        onClick={() => {
+                          const targetMode: ExTestCompileMode = previewShowAnswers ? 'loigiai' : 'dethi';
+                          setPdfScope('single');
+                          setPdfMode(targetMode);
+                          setActiveResultTab('pdf');
+                          handleCompilePdf({ scope: 'single', mode: targetMode });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        {copySuccess ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
-                            Đã sao chép
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5 mr-1.5" />
-                            Sao chép TeX
-                          </>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          downloadFile(
-                            activeResultTab === 'sol'
-                              ? currentExam.solutionTexContent
-                              : currentExam.fullTexContent,
-                            activeResultTab === 'sol'
-                              ? `loigiai-${currentExam.code}.tex`
-                              : `de-${currentExam.code}.tex`
-                          )
-                        }
-                        className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5 mr-1.5" />
-                        Tải file .tex
+                        <FileOutput className="w-3.5 h-3.5" />
+                        <span>Biên dịch PDF mã {currentExam.code}</span>
                       </button>
                     </div>
                   </div>
 
-                  <textarea
-                    readOnly
-                    value={
-                      activeResultTab === 'sol'
-                        ? currentExam.solutionTexContent
-                        : currentExam.fullTexContent
-                    }
-                    rows={16}
-                    className="w-full bg-slate-950 font-mono text-xs text-slate-200 p-4 rounded-2xl border border-slate-800 focus:outline-none leading-relaxed"
-                  />
+                  <div className="max-h-[600px] overflow-y-auto rounded-2xl bg-slate-950/70 p-3 sm:p-5 border border-slate-800">
+                    <ExamVisualPreview
+                      exam={currentExam}
+                      generalInfo={generalInfo}
+                      showAnswers={previewShowAnswers}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: Per-Code Generated Files Explorer */}
+              {activeResultTab === 'files' && currentExam && activeGeneratedFile && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  {/* Left: File List for Selected Exam Code */}
+                  <div className="lg:col-span-4 bg-slate-950 rounded-2xl border border-slate-800 p-3 space-y-3">
+                    <div>
+                      <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        File sinh riêng cho mã đề {currentExam.code}
+                      </div>
+                      <div className="mt-1 space-y-1">
+                        {generatedFilesForCode
+                          .filter(f => f.group === 'code')
+                          .map(file => {
+                            const isSelected = activeGeneratedFile.key === file.key;
+                            return (
+                              <button
+                                key={file.key}
+                                type="button"
+                                onClick={() => setActiveGeneratedFileKey(file.key)}
+                                className={`w-full text-left px-3 py-2 rounded-xl border transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-emerald-500/10 border-emerald-500/40 text-white'
+                                    : 'bg-transparent border-transparent hover:bg-slate-900 text-slate-300'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <FileText
+                                    className={`w-3.5 h-3.5 shrink-0 ${
+                                      isSelected ? 'text-emerald-400' : 'text-slate-500'
+                                    }`}
+                                  />
+                                  <span className="font-mono text-xs font-semibold truncate">
+                                    {file.path}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-400 truncate mt-0.5 pl-5">
+                                  {file.subtitle}
+                                </div>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-800 pt-3">
+                      <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        File dùng chung &amp; gói ex_test
+                      </div>
+                      <div className="mt-1 space-y-1">
+                        {generatedFilesForCode
+                          .filter(f => f.group === 'project')
+                          .map(file => {
+                            const isSelected = activeGeneratedFile.key === file.key;
+                            return (
+                              <button
+                                key={file.key}
+                                type="button"
+                                onClick={() => setActiveGeneratedFileKey(file.key)}
+                                className={`w-full text-left px-3 py-2 rounded-xl border transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-amber-500/10 border-amber-500/40 text-white'
+                                    : 'bg-transparent border-transparent hover:bg-slate-900 text-slate-300'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2">
+                                  {file.key === 'ex_test' ? (
+                                    <Package
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        isSelected ? 'text-amber-400' : 'text-slate-500'
+                                      }`}
+                                    />
+                                  ) : (
+                                    <FileCode
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        isSelected ? 'text-amber-400' : 'text-slate-500'
+                                      }`}
+                                    />
+                                  )}
+                                  <span className="font-mono text-xs font-semibold truncate">
+                                    {file.path}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-400 truncate mt-0.5 pl-5">
+                                  {file.subtitle}
+                                </div>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right: File Code Content Inspector */}
+                  <div className="lg:col-span-8 bg-slate-950 rounded-2xl border border-slate-800 p-4 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                      <div className="min-w-0">
+                        <div className="font-mono text-xs font-semibold text-emerald-400 truncate">
+                          {activeGeneratedFile.path}
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                          {activeGeneratedFile.subtitle} ·{' '}
+                          {activeGeneratedFile.content
+                            ? `${activeGeneratedFile.content.split('\n').length.toLocaleString('vi-VN')} dòng · ${(
+                                activeGeneratedFile.content.length / 1024
+                              ).toFixed(1)} KB`
+                            : isLoadingSty
+                            ? 'Đang nạp gói ex_test.sty...'
+                            : '0 dòng'}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleCopyActiveFile}
+                          disabled={!activeGeneratedFile.content}
+                          className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                        >
+                          {copySuccess ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 mr-1.5 text-emerald-400" />
+                              Đã sao chép
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 mr-1.5" />
+                              Sao chép
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={!activeGeneratedFile.content}
+                          onClick={() =>
+                            downloadFile(
+                              activeGeneratedFile.content,
+                              activeGeneratedFile.downloadName
+                            )
+                          }
+                          className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5 mr-1.5" />
+                          Tải file này
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      readOnly
+                      value={
+                        activeGeneratedFile.key === 'ex_test' && isLoadingSty
+                          ? 'Đang tải nội dung gói ex_test.sty...'
+                          : activeGeneratedFile.content
+                      }
+                      rows={19}
+                      spellCheck={false}
+                      className="w-full flex-1 bg-slate-900 font-mono text-xs text-slate-200 p-4 rounded-xl border border-slate-800 focus:outline-none leading-relaxed"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 3: Real PDF Compilation with bundled ex_test.sty */}
+              {activeResultTab === 'pdf' && currentExam && (
+                <div className="space-y-4">
+                  {/* Compilation Controls */}
+                  <div className="bg-slate-950 rounded-2xl border border-slate-800 p-4 sm:p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                          <FileOutput className="w-4 h-4 text-amber-400" />
+                          Biên dịch LaTeX sang PDF với gói ex_test.sty đi kèm
+                        </h4>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Hệ thống tự động đính kèm gói lệnh <span className="font-mono text-slate-300">ex_test.sty</span> (v3.0 beta 7) và biên dịch bằng <span className="font-mono text-slate-300">pdflatex</span> chuẩn tiếng Việt.
+                        </p>
+                      </div>
+
+                      <div className="inline-flex items-center bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => setPdfScope('single')}
+                          className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                            pdfScope === 'single'
+                              ? 'bg-amber-400 text-slate-950 font-semibold'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Chỉ mã đề {currentExam.code}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPdfScope('all')}
+                          className={`px-3 py-1.5 rounded-md transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                            pdfScope === 'all'
+                              ? 'bg-amber-400 text-slate-950 font-semibold'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Gộp cả {shuffledResults.shuffledExams.length} mã đề
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Mode Selector */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      {EX_TEST_MODE_OPTIONS.map(opt => {
+                        const isSelected = pdfMode === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            onClick={() => setPdfMode(opt.mode)}
+                            className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-emerald-500/10 border-emerald-500/40'
+                                : 'bg-slate-900 border-slate-800 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-white">{opt.label}</span>
+                              <span
+                                className={`font-mono text-[11px] ${
+                                  isSelected ? 'text-emerald-400' : 'text-slate-500'
+                                }`}
+                              >
+                                {opt.optionTag}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-1">{opt.desc}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Options & Action Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={pdfIncludeAnsBox}
+                          onChange={e => setPdfIncludeAnsBox(e.target.checked)}
+                          className="rounded border-slate-700 text-emerald-500"
+                        />
+                        <span>Kèm bảng đáp án cuối PDF (\indapan)</span>
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const targetExams =
+                              pdfScope === 'single'
+                                ? [currentExam]
+                                : shuffledResults.shuffledExams;
+                            const tex = buildStandaloneCompileTex(
+                              targetExams,
+                              pdfMode,
+                              generalInfo,
+                              {
+                                includeAnsBox: pdfIncludeAnsBox,
+                                headerStyle: settings.headerStyle,
+                              }
+                            );
+                            const name =
+                              pdfScope === 'single'
+                                ? `de-${currentExam.code}-${pdfMode}.tex`
+                                : `bo-de-${targetExams.length}ma-${pdfMode}.tex`;
+                            downloadFile(tex, name);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <FileCode className="w-3.5 h-3.5" />
+                          <span>Tải .tex độc lập</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isCompilingPdf}
+                          onClick={() => handleCompilePdf()}
+                          className="inline-flex items-center gap-2 px-5 py-2 rounded-xl text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          {isCompilingPdf ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>Đang biên dịch PDF (pdflatex)...</span>
+                            </>
+                          ) : currentCachedPdf ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Biên dịch lại PDF</span>
+                            </>
+                          ) : (
+                            <>
+                              <FileOutput className="w-4 h-4" />
+                              <span>Biên dịch PDF ngay</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Error Display + Optional LaTeX Log */}
+                  {pdfError && (
+                    <div className="bg-red-950/40 border border-red-500/40 rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex items-start gap-2.5 text-xs text-red-200">
+                          <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          <div>
+                            <div className="font-semibold text-red-300">{pdfError.message}</div>
+                            <p className="text-red-200/80 mt-0.5">
+                              Kiểm tra lại cú pháp LaTeX trong các câu hỏi nguồn (hoặc tải file .tex độc lập + gói ex_test.sty trong ZIP để biên dịch trên máy).
+                            </p>
+                          </div>
+                        </div>
+
+                        {pdfError.log && (
+                          <button
+                            type="button"
+                            onClick={() => setShowPdfLog(v => !v)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-900/50 hover:bg-red-900/80 text-red-100 border border-red-500/30 cursor-pointer whitespace-nowrap"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
+                            <span>{showPdfLog ? 'Ẩn log biên dịch' : 'Xem log biên dịch'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {showPdfLog && pdfError.log && (
+                        <pre className="bg-slate-950 text-red-200/90 font-mono text-[11px] p-3 rounded-xl border border-red-900/60 overflow-x-auto max-h-60 whitespace-pre-wrap">
+                          {pdfError.log}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Compiled PDF Preview Frame */}
+                  {currentCachedPdf ? (
+                    <div className="bg-slate-950 rounded-2xl border border-slate-800 overflow-hidden">
+                      <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                        <div className="text-xs text-slate-300 tabular-nums">
+                          <span className="font-mono font-semibold text-emerald-400">
+                            {currentCachedPdf.filename}
+                          </span>
+                          <span className="text-slate-600 mx-2" aria-hidden="true">·</span>
+                          <span>{currentCachedPdf.sizeKb.toLocaleString('vi-VN')} KB</span>
+                          <span className="text-slate-600 mx-2" aria-hidden="true">·</span>
+                          <span className="text-slate-400">
+                            Biên dịch lúc {currentCachedPdf.compiledAt}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadFile(
+                              currentCachedPdf.blob,
+                              currentCachedPdf.filename,
+                              'application/pdf'
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold text-slate-950 bg-emerald-400 hover:bg-emerald-300 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Tải file PDF</span>
+                        </button>
+                      </div>
+
+                      <iframe
+                        src={currentCachedPdf.objectUrl}
+                        title={`Xem trước ${currentCachedPdf.filename}`}
+                        className="w-full h-[600px] bg-white"
+                      />
+                    </div>
+                  ) : (
+                    <div className="bg-slate-950 rounded-2xl border border-dashed border-slate-800 p-10 text-center space-y-3">
+                      {isCompilingPdf ? (
+                        <>
+                          <Loader2 className="w-8 h-8 text-emerald-400 animate-spin mx-auto" />
+                          <div className="text-sm font-semibold text-white">
+                            Đang biên dịch {pdfScope === 'single' ? `mã đề ${currentExam.code}` : `${shuffledResults.shuffledExams.length} mã đề`} với gói ex_test.sty...
+                          </div>
+                          <p className="text-xs text-slate-400 max-w-md mx-auto">
+                            Quá trình biên dịch pdflatex có thể mất khoảng 5–15 giây tùy số lượng câu hỏi và hình vẽ TikZ.
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <FileOutput className="w-8 h-8 text-slate-600 mx-auto" />
+                          <div className="text-sm font-semibold text-slate-200">
+                            Sẵn sàng biên dịch PDF cho {pdfScope === 'single' ? `mã đề ${currentExam.code}` : `cả ${shuffledResults.shuffledExams.length} mã đề`}
+                          </div>
+                          <p className="text-xs text-slate-400 max-w-md mx-auto">
+                            Chọn chế độ gói <span className="font-mono text-slate-300">ex_test</span> phía trên rồi nhấn <strong className="text-white">Biên dịch PDF ngay</strong> để xem trước trực tiếp và tải file PDF hoàn chỉnh.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

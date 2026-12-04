@@ -12,75 +12,78 @@ export const DEFAULT_GENERAL_INFO: GeneralInfoConfig = {
   customMaDeList: '101, 102, 103, 104',
 };
 
-export const DAU_MAIN_DE = `\\documentclass[12pt,a4paper,oneside]{book}
+export type ExTestCompileMode = 'dethi' | 'color' | 'loigiai' | 'solcolor';
+
+/**
+ * Safely escapes plain-text LaTeX characters (&, %, #, _) in metadata headers
+ */
+export function escapeLatexText(input: string): string {
+  if (!input) return '';
+  return input
+    .replace(/(?<!\\)&/g, '\\&')
+    .replace(/(?<!\\)%/g, '\\%')
+    .replace(/(?<!\\)#/g, '\\#')
+    .replace(/(?<!\\)_/g, '\\_');
+}
+
+export function buildExTestPreamble(mode: ExTestCompileMode = 'dethi'): string {
+  const isSol = mode === 'loigiai' || mode === 'solcolor';
+  const badgeText = isSol ? 'HƯỚNG DẪN GIẢI CHI TIẾT' : 'ĐỀ CHÍNH THỨC';
+  const exOption = mode;
+
+  return `\\documentclass[12pt,a4paper,oneside]{article}
+\\usepackage[utf8]{vietnam}
 \\usepackage{lastpage}
-\\usepackage{amsmath,amssymb}
-\\usepackage{mathrsfs}
+\\usepackage{amsmath,amssymb,mathrsfs}
 \\usepackage{fancyhdr}
 \\usepackage{enumerate}
 \\usepackage{tikz,tkz-tab}
 \\usepackage{tkz-euclide}
 \\usepackage{tikz-3dplot}
-\\usetikzlibrary{calc}
+\\usetikzlibrary{calc,arrows,intersections,angles,quotes,shapes.geometric,patterns}
 \\usepackage[many]{tcolorbox}
-\\usepackage[tikz]{bclogo}
-\\usetikzlibrary{arrows,calc,intersections,angles,quotes,shapes.geometric}
-\\usepackage{tabvar}
-\\usepackage{venndiagram}
 \\usepackage{pgfplots}
 \\usepgfplotslibrary{fillbetween}
-\\usetikzlibrary{patterns}
-\\pgfplotsset{compat=1.9}
-\\usepackage[top=1.0cm, bottom=1.25cm, left=1.5cm, right=1.5cm]{geometry}
+\\pgfplotsset{compat=1.18}
+\\usepackage[top=1.2cm, bottom=1.4cm, left=1.5cm, right=1.5cm]{geometry}
 \\usepackage[hidelinks,unicode]{hyperref}
-\\usepackage[book]{ex_test} 
-\\def\\colorEX{\\color{blue}}
-\\renewtheorem{ex}{\\color{black}Câu}
-\\newtheorem{bt}{\\color{black}Bài}
-\\newtheorem{vd}{\\color{black}Ví dụ}
 \\usepackage{esvect}
+\\usepackage{titlesec}
+\\usepackage[${exOption}]{ex_test}
+\\providecommand{\\labelthm}{Câu}
 \\def\\vec{\\vv}
 \\def\\overrightarrow{\\vv}
 \\newcommand{\\hoac}[1]{\\left[\\begin{aligned}#1\\end{aligned}\\right.}
 \\newcommand{\\heva}[1]{\\left\\{\\begin{aligned}#1\\end{aligned}\\right.}
-\\renewcommand{\\baselinestretch}{1.4}
-\\makeatletter
+\\renewcommand{\\baselinestretch}{1.3}
 \\renewcommand{\\labelenumi}{\\alph{enumi})}
-\\renewcommand \\thesection {\\@arabic\\c@section}
 \\newcommand{\\Tieude}[1]{
     \\noindent
-    \\begin{minipage}[b]{0.4\\textwidth}
-        \\centerline{{\\fontsize{13}{0}\\selectfont \\tdso}}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\underline{\\tdtruong}}}
-        \\centerline{\\fbox{\\textbf{ĐỀ CHÍNH THỨC}}}
+    \\begin{minipage}[b]{0.42\\textwidth}
+        \\centerline{{\\fontsize{12}{14}\\selectfont \\tdso}}
+        \\centerline{\\textbf{\\fontsize{12}{14}\\selectfont \\underline{\\tdtruong}}}
+        \\centerline{\\fbox{\\textbf{${badgeText}}}}
     \\end{minipage}
-    \\begin{minipage}[b]{0.6\\textwidth}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\tdkithi}}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\tdlop}}
-        \\centerline{\\textbf{\\fontsize{12}{0}\\selectfont \\tdthoigian} \\textit{(Không kể thời gian phát đề)}}
-    \\end{minipage}\\\\[0.05cm]
-    \\begin{minipage}[b]{0.4\\textwidth}
-        \\centerline{\\hspace*{1cm}(\\textit{Đề gồm có \\pageref{LastPage} trang})}
+    \\begin{minipage}[b]{0.58\\textwidth}
+        \\centerline{\\textbf{\\fontsize{12}{14}\\selectfont \\tdkithi}}
+        \\centerline{\\textbf{\\fontsize{12}{14}\\selectfont \\tdlop}}
+        \\centerline{\\textbf{\\fontsize{11}{13}\\selectfont \\tdthoigian}${isSol ? '' : ' \\textit{(Không kể thời gian phát đề)}'}}
+    \\end{minipage}\\\\[0.1cm]
+    \\begin{minipage}[b]{0.42\\textwidth}
+        \\centerline{(\\textit{Đề gồm có \\pageref{LastPage} trang})}
     \\end{minipage}
-    \\begin{minipage}[b]{0.6\\textwidth}
-        \\rightline{\\fbox{\\textbf{Mã đề:\\ #1}}}
-    \\end{minipage}\\\\[0.5cm]
-    \\textit{\\textbf{Họ và tên học sinh:}}\\makebox[6cm]\\dotfill \\textit{\\textbf{Lớp}}:\\makebox[3cm]\\dotfill \\textit{\\textbf{SBD}}:\\dotfill 
+    \\begin{minipage}[b]{0.58\\textwidth}
+        \\rightline{\\fbox{\\textbf{Mã đề: #1}}}
+    \\end{minipage}\\\\[0.35cm]
+    ${isSol ? '' : '\\textit{\\textbf{Họ và tên học sinh:}}\\makebox[6.5cm]\\dotfill \\textit{\\textbf{Lớp:}}\\makebox[2.2cm]\\dotfill \\textit{\\textbf{SBD:}}\\dotfill'}
     \\pagestyle{fancy}
     \\fancyhf{}
-    \\rfoot{\\textit{Trang \\thepage/\\pageref{LastPage} \\, - \\, \\textbf{Mã đề: #1}}} 
-    \\lfoot{\\textit{\\ttgv}} 
+    \\rfoot{\\textit{Trang \\thepage/\\pageref{LastPage} \\, - \\, \\textbf{Mã đề: #1}}}
+    \\lfoot{\\textit{\\ttgv}}
+    \\renewcommand{\\headrulewidth}{0pt}
+    \\renewcommand{\\footrulewidth}{0.4pt}
+    \\par\\medskip
 }
-\\usepackage{fontawesome5}
-\\usepackage{mathptmx}
-\\usepackage{twemojis}
-\\renewcommand{\\headrulewidth}{0.0pt}
-\\renewcommand{\\footrulewidth}{0.2pt}
-\\usepackage{varwidth}
-\\usepackage[fontsize=13pt]{scrextend}
-\\usepackage{titlesec}
-\\renewcommand{\\thesubsection}{\\Roman{subsection}}
-\\titleformat{\\subsection}{\\bf\\fontfamily{qag}\\selectfont}{\\bfseries\\fontfamily{qag}\\selectfont}{0.1cm}{PHẦN \\thesubsection: }[]
 \\newcommand{\\indapan}[3]{
     \\begin{center}
         \\bfseries ĐÁP ÁN MÃ ĐỀ - {#1}
@@ -88,76 +91,11 @@ export const DAU_MAIN_DE = `\\documentclass[12pt,a4paper,oneside]{book}
     \\inputansbox{#2}{#3}
 }
 `;
-
-export const DAU_MAIN_LG = `\\documentclass[12pt,a4paper,oneside]{book}
-\\usepackage{lastpage}
-\\usepackage{amsmath,amssymb}
-\\usepackage{mathrsfs}
-\\usepackage{fancyhdr}
-\\usepackage{enumerate}
-\\usepackage{tikz,tkz-tab}
-\\usepackage{tkz-euclide}
-\\usepackage{tikz-3dplot}
-\\usetikzlibrary{calc}
-\\usepackage[many]{tcolorbox}
-\\usepackage[tikz]{bclogo}
-\\usetikzlibrary{arrows,calc,intersections,angles,quotes,shapes.geometric}
-\\usepackage{tabvar}
-\\usepackage{venndiagram}
-\\usepackage{pgfplots}
-\\usepgfplotslibrary{fillbetween}
-\\usetikzlibrary{patterns}
-\\pgfplotsset{compat=1.9}
-\\usepackage[top=1.0cm, bottom=1.25cm, left=1.5cm, right=1.5cm]{geometry}
-\\usepackage[hidelinks,unicode]{hyperref}
-\\usepackage[loigiai]{ex_test} 
-\\def\\colorEX{\\color{blue}}
-\\renewtheorem{ex}{\\color{black}Câu}
-\\newtheorem{bt}{\\color{black}Bài}
-\\newtheorem{vd}{\\color{black}Ví dụ}
-\\usepackage{esvect}
-\\def\\vec{\\vv}
-\\def\\overrightarrow{\\vv}
-\\newcommand{\\hoac}[1]{\\left[\\begin{aligned}#1\\end{aligned}\\right.}
-\\newcommand{\\heva}[1]{\\left\\{\\begin{aligned}#1\\end{aligned}\\right.}
-\\renewcommand{\\baselinestretch}{1.4}
-\\makeatletter
-\\renewcommand{\\labelenumi}{\\alph{enumi})}
-\\renewcommand \\thesection {\\@arabic\\c@section}
-\\newcommand{\\Tieude}[1]{
-    \\noindent
-    \\begin{minipage}[b]{0.4\\textwidth}
-        \\centerline{{\\fontsize{13}{0}\\selectfont \\tdso}}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\underline{\\tdtruong}}}
-        \\centerline{\\fbox{\\textbf{HƯỚNG DẪN GIẢI CHI TIẾT}}}
-    \\end{minipage}
-    \\begin{minipage}[b]{0.6\\textwidth}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\tdkithi}}
-        \\centerline{\\textbf{\\fontsize{13}{0}\\selectfont \\tdlop}}
-        \\centerline{\\textbf{\\fontsize{12}{0}\\selectfont \\tdthoigian}}
-    \\end{minipage}\\\\[0.05cm]
-    \\begin{minipage}[b]{0.4\\textwidth}
-        \\centerline{\\hspace*{1cm}(\\textit{Đề gồm có \\pageref{LastPage} trang})}
-    \\end{minipage}
-    \\begin{minipage}[b]{0.6\\textwidth}
-        \\rightline{\\fbox{\\textbf{Mã đề:\\ #1}}}
-    \\end{minipage}\\\\[0.5cm]
-    \\pagestyle{fancy}
-    \\fancyhf{}
-    \\rfoot{\\textit{Trang \\thepage/\\pageref{LastPage} \\, - \\, \\textbf{Đề #1}}} 
-    \\lfoot{\\textit{\\ttgv}}
 }
-\\usepackage{fontawesome5}
-\\usepackage{mathptmx}
-\\usepackage{twemojis}
-\\renewcommand{\\headrulewidth}{0.0pt}
-\\renewcommand{\\footrulewidth}{0.2pt}
-\\usepackage{varwidth}
-\\usepackage[fontsize=13pt]{scrextend}
-\\usepackage{titlesec}
-\\renewcommand{\\thesubsection}{\\Roman{subsection}}
-\\titleformat{\\subsection}{\\bf\\fontfamily{qag}\\selectfont}{\\bfseries\\fontfamily{qag}\\selectfont}{0.1cm}{PHẦN \\thesubsection: }[]
-`;
+
+export const DAU_MAIN_DE = buildExTestPreamble('dethi');
+
+export const DAU_MAIN_LG = buildExTestPreamble('loigiai');
 
 export const SAMPLE_EX_TEST_TEX = `% ==============================================================================
 % ĐỀ KIỂM TRA MẪU CẤU TRÚC 2025 MÔN TOÁN THPT (GÓI EX_TEST)
